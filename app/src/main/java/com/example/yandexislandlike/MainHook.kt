@@ -19,6 +19,7 @@ class MainHook : IXposedHookLoadPackage {
     @Volatile private var lastServiceRef: WeakReference<Any>? = null
     @Volatile private var optimisticFav: Boolean? = null
     @Volatile private var optimisticUntil: Long = 0L
+    @Volatile private var lastSyncedFav: Boolean? = null
 
     private fun getYandexController(service: Any): MediaController? {
         val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
@@ -52,7 +53,7 @@ class MainHook : IXposedHookLoadPackage {
                             }
                             XposedHelpers.callMethod(cb, "e", "EVENT_FAVORITE_STATE_CHANGED", bundle)
                         }
-                        Log.i("YandexIslandLike", "Broadcasted EVENT_FAVORITE_STATE_CHANGED(isFavorite=$newIsFav) to $count")
+                        Log.i("YandexIslandLike", "Synced fav=$newIsFav to $count")
                     } finally {
                         cbList.finishBroadcast()
                     }
@@ -65,7 +66,6 @@ class MainHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
-        Log.i("YandexIslandLike", "module loaded")
 
         try {
             XposedHelpers.findAndHookMethod(
@@ -77,13 +77,20 @@ class MainHook : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val ev = param.args[0] as? String ?: return
+                        if (ev == "EVENT_FAVORITE_STATE_CHANGED") return
+
                         val b = param.args[1] as? Bundle ?: return
-                        if (ev == "EVENT_MUSIC_INFO_INIT" && b.getString("packageName") == "ru.yandex.music") {
-                            val service = lastServiceRef?.get() ?: return
-                            val fav = getCurrentYandexFav(service)
-                            if (fav != null) {
-                                b.putBoolean("isFavorite", fav)
-                            }
+                        val service = lastServiceRef?.get() ?: return
+                        val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
+                        if (currentPkg != "ru.yandex.music") return
+
+                        val fav = getCurrentYandexFav(service) ?: return
+                        if (b.containsKey("isFavorite")) {
+                            b.putBoolean("isFavorite", fav)
+                        }
+                        if (lastSyncedFav != fav) {
+                            lastSyncedFav = fav
+                            broadcastFavoriteState(service, fav)
                         }
                     }
                 }
@@ -105,6 +112,12 @@ class MainHook : IXposedHookLoadPackage {
                     val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
                     lastServiceRef = WeakReference(service)
 
+                    if (action == "action_play_next" || action == "action_play_prev") {
+                        optimisticFav = null
+                        optimisticUntil = 0L
+                        return
+                    }
+
                     if (action != "action_favorite") return
 
                     val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
@@ -120,9 +133,9 @@ class MainHook : IXposedHookLoadPackage {
                             val newIsFav = (likeAction.action == "actionLike")
                             optimisticFav = newIsFav
                             optimisticUntil = System.currentTimeMillis() + 1500L
+                            lastSyncedFav = newIsFav
 
                             controller.transportControls.sendCustomAction(likeAction, null)
-                            Log.i("YandexIslandLike", "sent -> ${likeAction.action}")
                             broadcastFavoriteState(service, newIsFav)
                             param.result = Bundle().apply {
                                 putInt("returnCode", 0)
