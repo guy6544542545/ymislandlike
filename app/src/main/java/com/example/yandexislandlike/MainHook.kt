@@ -88,7 +88,7 @@ class MainHook : IXposedHookLoadPackage {
 
                         if (action == "get_support_event") {
                             val mask = out.getInt("returnData", 0)
-                            out.putInt("returnData", mask or 8)
+                            out.putInt("returnData", mask or 0x3FF)
                         } else if (action == "get_is_favorite") {
                             try {
                                 val controller = getYandexController(service)
