@@ -12,6 +12,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 
 class MainHook : IXposedHookLoadPackage {
 
+    private val ignoredActions = setOf(
+        "get_position",
+        "get_duration",
+        "get_support_event",
+        "get_is_favorite",
+        "get_media_button_data"
+    )
+
     private fun getYandexController(service: Any): MediaController? {
         val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
         val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
@@ -33,13 +41,16 @@ class MainHook : IXposedHookLoadPackage {
 
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val action = param.args[0] as? String ?: return
-                        if (action != "action_favorite") return
-
                         val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
                         val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
-                        if (currentPkg != "ru.yandex.music") return
 
-                        XposedBridge.log("YandexIslandLike: action_favorite caught!")
+                        if (action !in ignoredActions) {
+                            XposedBridge.log("YandexIslandLike: CLICK/CMD -> action=$action, pkg=$currentPkg")
+                        }
+
+                        if (currentPkg != "ru.yandex.music") return
+                        if (!action.contains("fav", ignoreCase = true) && !action.contains("like", ignoreCase = true)) return
+
                         try {
                             val controller = getYandexController(service)
                             val customActions = controller?.playbackState?.customActions
