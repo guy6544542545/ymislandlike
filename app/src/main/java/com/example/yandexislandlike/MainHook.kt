@@ -9,6 +9,7 @@ import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.lang.reflect.Modifier
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -21,47 +22,45 @@ class MainHook : IXposedHookLoadPackage {
     private fun postFavoriteEvent(cl: ClassLoader, newIsFav: Boolean) {
         try {
             val eventClass = XposedHelpers.findClass("com.vivo.musicwidgetmix.event.FavoriteStateChangeEvent", cl)
-            val ctors = eventClass.declaredConstructors.joinToString { c ->
-                c.parameterTypes.joinToString(",", "(", ")") { it.simpleName }
-            }
-            Log.i("YandexIslandLike", "FavoriteStateChangeEvent ctors: $ctors")
+            val ctor = eventClass.getDeclaredConstructor().apply { isAccessible = true }
+            val event = ctor.newInstance()
 
-            val event = eventClass.declaredConstructors.firstNotNullOfOrNull { ctor ->
-                ctor.isAccessible = true
-                val p = ctor.parameterTypes
-                when {
-                    p.size == 1 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) ->
-                        ctor.newInstance(newIsFav)
-                    p.size == 2 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) && p[1] == String::class.java ->
-                        ctor.newInstance(newIsFav, "ru.yandex.music")
-                    p.size == 2 && p[0] == String::class.java && (p[1] == Boolean::class.javaPrimitiveType || p[1] == Boolean::class.javaObjectType) ->
-                        ctor.newInstance("ru.yandex.music", newIsFav)
-                    else -> null
+            val fieldsInfo = eventClass.declaredFields.joinToString { "${it.name}:${it.type.simpleName}" }
+            Log.i("YandexIslandLike", "FavoriteStateChangeEvent fields: [$fieldsInfo]")
+
+            for (field in eventClass.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                field.isAccessible = true
+                when (field.type) {
+                    Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> field.set(event, newIsFav)
+                    String::class.java -> field.set(event, "ru.yandex.music")
                 }
             }
 
-            if (event == null) {
-                Log.i("YandexIslandLike", "Could not instantiate FavoriteStateChangeEvent")
-                return
-            }
-
-            val busClass = XposedHelpers.findClassIfExists("org.greenrobot.eventbus.EventBus", cl)
-                ?: XposedHelpers.findClassIfExists("org.greenrobot.eventbus.c", cl)
-            if (busClass != null) {
+            val candidates = listOf("EventBus", "a", "b", "c", "d", "e", "f")
+            var posted = false
+            for (name in candidates) {
+                val busClass = XposedHelpers.findClassIfExists("org.greenrobot.eventbus.$name", cl) ?: continue
                 val getDefault = busClass.declaredMethods.firstOrNull {
-                    it.parameterTypes.isEmpty() && it.returnType == busClass
-                }
-                val bus = getDefault?.invoke(null)
+                    Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() && it.returnType == busClass
+                } ?: continue
                 val postMethod = busClass.declaredMethods.firstOrNull {
-                    it.parameterTypes.size == 1 && it.parameterTypes[0] == Any::class.java && it.returnType == Void.TYPE
-                }
-                if (bus != null && postMethod != null) {
-                    postMethod.isAccessible = true
+                    !Modifier.isStatic(it.modifiers) && it.parameterTypes.size == 1 &&
+                        it.parameterTypes[0] == Any::class.java && it.returnType == Void.TYPE
+                } ?: continue
+
+                getDefault.isAccessible = true
+                postMethod.isAccessible = true
+                val bus = getDefault.invoke(null)
+                if (bus != null) {
                     postMethod.invoke(bus, event)
-                    Log.i("YandexIslandLike", "Posted FavoriteStateChangeEvent($newIsFav) via ${busClass.name}")
+                    Log.i("YandexIslandLike", "Posted FavoriteStateChangeEvent($newIsFav) via ${busClass.name}.${postMethod.name}")
+                    posted = true
+                    break
                 }
-            } else {
-                Log.i("YandexIslandLike", "EventBus class not found")
+            }
+            if (!posted) {
+                Log.i("YandexIslandLike", "EventBus post method not found")
             }
         } catch (e: Throwable) {
             Log.i("YandexIslandLike", "postFavoriteEvent err: $e")
