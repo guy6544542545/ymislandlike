@@ -7,7 +7,6 @@ import android.os.Bundle
 import android.util.Log
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 
@@ -18,7 +17,15 @@ class MainHook : IXposedHookLoadPackage {
         "get_duration",
         "get_support_event",
         "get_is_favorite",
-        "get_media_button_data"
+        "get_media_button_data",
+        "get_audio_level",
+        "get_is_tencent_auth",
+        "get_track_name",
+        "get_artist_name",
+        "get_loop_mode",
+        "get_pkg_play_state",
+        "action_data_collect",
+        "action_request_whole_lrc"
     )
 
     private fun getYandexController(service: Any): MediaController? {
@@ -29,7 +36,7 @@ class MainHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
-        Log.i("YandexIslandLike", "YandexIslandLike: module loaded")
+        Log.i("YandexIslandLike", "module loaded")
 
         try {
             XposedHelpers.findAndHookMethod(
@@ -46,35 +53,28 @@ class MainHook : IXposedHookLoadPackage {
                         val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
 
                         if (action !in ignoredActions) {
-                            Log.i("YandexIslandLike", "YandexIslandLike: CLICK/CMD -> action=$action, pkg=$currentPkg")
+                            Log.i("YandexIslandLike", "CLICK/CMD -> action=$action, pkg=$currentPkg")
                         }
 
                         if (currentPkg != "ru.yandex.music") return
+                        if (action.startsWith("get_")) return
                         if (!action.contains("fav", ignoreCase = true) && !action.contains("like", ignoreCase = true)) return
 
                         try {
                             val controller = getYandexController(service)
-                            val customActions = controller?.playbackState?.customActions
-                            val names = customActions?.joinToString { "${it.action}:${it.name}" }
-                            Log.i("YandexIslandLike", "YandexIslandLike: actions=[$names]")
-
-                            val likeAction = customActions?.firstOrNull {
-                                val name = it.name.toString()
-                                val act = it.action.toString()
-                                name.startsWith("Нравится", ignoreCase = true) ||
-                                    name.startsWith("Like", ignoreCase = true) ||
-                                    act.contains("like", ignoreCase = true)
+                            val likeAction = controller?.playbackState?.customActions?.firstOrNull {
+                                it.action == "actionLike" || it.action == "actionUndoLike"
                             }
 
                             if (likeAction != null) {
                                 controller.transportControls.sendCustomAction(likeAction, null)
-                                Log.i("YandexIslandLike", "YandexIslandLike: sent -> ${likeAction.name}")
+                                Log.i("YandexIslandLike", "sent -> ${likeAction.action}")
                                 param.result = Bundle().apply {
                                     putInt("returnCode", 0)
                                 }
                             }
                         } catch (e: Throwable) {
-                            Log.i("YandexIslandLike", "YandexIslandLike error: $e")
+                            Log.i("YandexIslandLike", "error: $e")
                         }
                     }
 
@@ -93,27 +93,21 @@ class MainHook : IXposedHookLoadPackage {
                             try {
                                 val controller = getYandexController(service)
                                 val likeAction = controller?.playbackState?.customActions?.firstOrNull {
-                                    val name = it.name.toString()
-                                    name.startsWith("Нравится", ignoreCase = true) ||
-                                        name.startsWith("Like", ignoreCase = true)
+                                    it.action == "actionLike" || it.action == "actionUndoLike"
                                 }
                                 if (likeAction != null) {
-                                    val name = likeAction.name.toString()
-                                    val isFav = name.contains("Выбрано", ignoreCase = true) ||
-                                        name.contains("Убрать", ignoreCase = true) ||
-                                        name.contains("Unlike", ignoreCase = true)
-                                    out.putBoolean("returnData", isFav)
+                                    out.putBoolean("returnData", likeAction.action == "actionUndoLike")
                                 }
                             } catch (e: Throwable) {
-                                Log.i("YandexIslandLike", "YandexIslandLike get_is_favorite err: $e")
+                                Log.i("YandexIslandLike", "get_is_favorite err: $e")
                             }
                         }
                     }
                 }
             )
-            Log.i("YandexIslandLike", "YandexIslandLike: hook installed OK")
+            Log.i("YandexIslandLike", "hook installed OK")
         } catch (e: Throwable) {
-            Log.i("YandexIslandLike", "YandexIslandLike: hook FAILED -> $e")
+            Log.i("YandexIslandLike", "hook FAILED -> $e")
         }
     }
 }
