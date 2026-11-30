@@ -4,14 +4,21 @@ import android.content.Context
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import java.lang.reflect.Modifier
+import java.lang.ref.WeakReference
 
 class MainHook : IXposedHookLoadPackage {
+
+    @Volatile private var islandWidgetRef: WeakReference<Any>? = null
+    @Volatile private var optimisticFav: Boolean? = null
+    @Volatile private var optimisticUntil: Long = 0L
 
     private fun getYandexController(service: Any): MediaController? {
         val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
@@ -19,57 +26,63 @@ class MainHook : IXposedHookLoadPackage {
         return msm.getActiveSessions(null).firstOrNull { it.packageName == "ru.yandex.music" }
     }
 
-    private fun postFavoriteEvent(cl: ClassLoader, newIsFav: Boolean) {
-        try {
-            val eventClass = XposedHelpers.findClass("com.vivo.musicwidgetmix.event.FavoriteStateChangeEvent", cl)
-            val ctor = eventClass.getDeclaredConstructor().apply { isAccessible = true }
-            val event = ctor.newInstance()
+    private fun notifyIslandWidget(cl: ClassLoader, newIsFav: Boolean) {
+        val widget = islandWidgetRef?.get()
+        if (widget == null) {
+            Log.i("YandexIslandLike", "IslandMusicWidget instance is null")
+            return
+        }
 
-            val fieldsInfo = eventClass.declaredFields.joinToString { "${it.name}:${it.type.simpleName}" }
-            Log.i("YandexIslandLike", "FavoriteStateChangeEvent fields: [$fieldsInfo]")
-
-            for (field in eventClass.declaredFields) {
-                if (Modifier.isStatic(field.modifiers)) continue
-                field.isAccessible = true
-                when (field.type) {
-                    Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> field.set(event, newIsFav)
-                    String::class.java -> field.set(event, "ru.yandex.music")
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val methods = widget.javaClass.declaredMethods.filter {
+                    it.name.contains("Favorite", ignoreCase = true)
                 }
-            }
-
-            val candidates = listOf("EventBus", "a", "b", "c", "d", "e", "f")
-            var posted = false
-            for (name in candidates) {
-                val busClass = XposedHelpers.findClassIfExists("org.greenrobot.eventbus.$name", cl) ?: continue
-                val getDefault = busClass.declaredMethods.firstOrNull {
-                    Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() && it.returnType == busClass
-                } ?: continue
-                val postMethod = busClass.declaredMethods.firstOrNull {
-                    !Modifier.isStatic(it.modifiers) && it.parameterTypes.size == 1 &&
-                        it.parameterTypes[0] == Any::class.java && it.returnType == Void.TYPE
-                } ?: continue
-
-                getDefault.isAccessible = true
-                postMethod.isAccessible = true
-                val bus = getDefault.invoke(null)
-                if (bus != null) {
-                    postMethod.invoke(bus, event)
-                    Log.i("YandexIslandLike", "Posted FavoriteStateChangeEvent($newIsFav) via ${busClass.name}.${postMethod.name}")
-                    posted = true
-                    break
+                val sigs = methods.joinToString { m ->
+                    "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})"
                 }
+                Log.i("YandexIslandLike", "Island fav methods: $sigs")
+
+                val target = methods.firstOrNull { it.name == "onFavoriteStateChanged" } ?: methods.firstOrNull()
+                if (target != null) {
+                    target.isAccessible = true
+                    val p = target.parameterTypes
+                    when {
+                        p.isEmpty() -> target.invoke(widget)
+                        p.size == 1 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) ->
+                            target.invoke(widget, newIsFav)
+                        p.size == 1 && p[0].name == "com.vivo.musicwidgetmix.event.FavoriteStateChangeEvent" -> {
+                            val ev = p[0].getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+                            target.invoke(widget, ev)
+                        }
+                        else -> Log.i("YandexIslandLike", "Unsupported params for ${target.name}")
+                    }
+                    Log.i("YandexIslandLike", "Invoked ${target.name} on IslandMusicWidget")
+                }
+            } catch (e: Throwable) {
+                Log.i("YandexIslandLike", "notifyIslandWidget err: $e")
             }
-            if (!posted) {
-                Log.i("YandexIslandLike", "EventBus post method not found")
-            }
-        } catch (e: Throwable) {
-            Log.i("YandexIslandLike", "postFavoriteEvent err: $e")
         }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
         Log.i("YandexIslandLike", "module loaded")
+
+        try {
+            val islandClass = XposedHelpers.findClass(
+                "com.vivo.musicwidgetmix.view.steep.island.IslandMusicWidget",
+                lpparam.classLoader
+            )
+            XposedBridge.hookAllConstructors(islandClass, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    islandWidgetRef = WeakReference(param.thisObject)
+                    Log.i("YandexIslandLike", "Captured IslandMusicWidget instance")
+                }
+            })
+        } catch (e: Throwable) {
+            Log.i("YandexIslandLike", "IslandMusicWidget hook err: $e")
+        }
 
         try {
             XposedHelpers.findAndHookMethod(
@@ -96,9 +109,12 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (likeAction != null) {
                                 val newIsFav = (likeAction.action == "actionLike")
+                                optimisticFav = newIsFav
+                                optimisticUntil = System.currentTimeMillis() + 1500L
+
                                 controller.transportControls.sendCustomAction(likeAction, null)
                                 Log.i("YandexIslandLike", "sent -> ${likeAction.action}")
-                                postFavoriteEvent(lpparam.classLoader, newIsFav)
+                                notifyIslandWidget(lpparam.classLoader, newIsFav)
                                 param.result = Bundle().apply {
                                     putInt("returnCode", 0)
                                 }
@@ -120,6 +136,11 @@ class MainHook : IXposedHookLoadPackage {
                             val mask = out.getInt("returnData", 0)
                             out.putInt("returnData", mask or 0x3FF)
                         } else if (action == "get_is_favorite") {
+                            val opt = optimisticFav
+                            if (opt != null && System.currentTimeMillis() < optimisticUntil) {
+                                out.putBoolean("returnData", opt)
+                                return
+                            }
                             try {
                                 val controller = getYandexController(service)
                                 val likeAction = controller?.playbackState?.customActions?.firstOrNull {
