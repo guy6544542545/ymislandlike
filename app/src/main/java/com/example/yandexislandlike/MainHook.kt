@@ -4,21 +4,19 @@ import android.content.Context
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
+import android.os.RemoteCallbackList
 import android.util.Log
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 
 class MainHook : IXposedHookLoadPackage {
 
-    @Volatile private var islandWidgetRef: WeakReference<Any>? = null
     @Volatile private var optimisticFav: Boolean? = null
     @Volatile private var optimisticUntil: Long = 0L
+    @Volatile private var loggedCallbackMethods = false
 
     private fun getYandexController(service: Any): MediaController? {
         val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
@@ -26,63 +24,103 @@ class MainHook : IXposedHookLoadPackage {
         return msm.getActiveSessions(null).firstOrNull { it.packageName == "ru.yandex.music" }
     }
 
-    private fun notifyIslandWidget(cl: ClassLoader, newIsFav: Boolean) {
-        val widget = islandWidgetRef?.get()
-        if (widget == null) {
-            Log.i("YandexIslandLike", "IslandMusicWidget instance is null")
-            return
+    private fun invokeFavOnCallback(cb: Any, newIsFav: Boolean) {
+        val methods = cb.javaClass.methods.filter {
+            it.name.contains("fav", ignoreCase = true)
         }
-
-        Handler(Looper.getMainLooper()).post {
+        for (m in methods) {
             try {
-                val methods = widget.javaClass.declaredMethods.filter {
-                    it.name.contains("Favorite", ignoreCase = true)
+                m.isAccessible = true
+                val p = m.parameterTypes
+                when {
+                    p.isEmpty() -> m.invoke(cb)
+                    p.size == 1 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) ->
+                        m.invoke(cb, newIsFav)
+                    p.size == 2 && p[0] == String::class.java && (p[1] == Boolean::class.javaPrimitiveType || p[1] == Boolean::class.javaObjectType) ->
+                        m.invoke(cb, "ru.yandex.music", newIsFav)
+                    p.size == 2 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) && p[1] == String::class.java ->
+                        m.invoke(cb, newIsFav, "ru.yandex.music")
+                    else -> continue
                 }
-                val sigs = methods.joinToString { m ->
+                Log.i("YandexIslandLike", "Called ${cb.javaClass.simpleName}.${m.name}($newIsFav)")
+                return
+            } catch (e: Throwable) {
+                Log.i("YandexIslandLike", "invoke ${m.name} err: $e")
+            }
+        }
+    }
+
+    private fun notifyRemoteCallbacks(service: Any, cl: ClassLoader, newIsFav: Boolean) {
+        try {
+            val islandIface = XposedHelpers.findClassIfExists("com.vivo.musicwidgetmix.remote.IIslandMusicCallback", cl)
+            val keyguardIface = XposedHelpers.findClassIfExists("com.vivo.musicwidgetmix.remote.IKeyguardMusicCallback", cl)
+
+            if (!loggedCallbackMethods && islandIface != null) {
+                loggedCallbackMethods = true
+                val sigs = islandIface.declaredMethods.joinToString { m ->
                     "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})"
                 }
-                Log.i("YandexIslandLike", "Island fav methods: $sigs")
-
-                val target = methods.firstOrNull { it.name == "onFavoriteStateChanged" } ?: methods.firstOrNull()
-                if (target != null) {
-                    target.isAccessible = true
-                    val p = target.parameterTypes
-                    when {
-                        p.isEmpty() -> target.invoke(widget)
-                        p.size == 1 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) ->
-                            target.invoke(widget, newIsFav)
-                        p.size == 1 && p[0].name == "com.vivo.musicwidgetmix.event.FavoriteStateChangeEvent" -> {
-                            val ev = p[0].getDeclaredConstructor().apply { isAccessible = true }.newInstance()
-                            target.invoke(widget, ev)
-                        }
-                        else -> Log.i("YandexIslandLike", "Unsupported params for ${target.name}")
-                    }
-                    Log.i("YandexIslandLike", "Invoked ${target.name} on IslandMusicWidget")
-                }
-            } catch (e: Throwable) {
-                Log.i("YandexIslandLike", "notifyIslandWidget err: $e")
+                Log.i("YandexIslandLike", "IIslandMusicCallback methods: $sigs")
             }
+
+            var foundAny = false
+            for (field in service.javaClass.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                field.isAccessible = true
+                val value = field.get(service) ?: continue
+
+                when {
+                    value is RemoteCallbackList<*> -> {
+                        synchronized(value) {
+                            val n = value.beginBroadcast()
+                            try {
+                                for (i in 0 until n) {
+                                    val item = value.getBroadcastItem(i) ?: continue
+                                    foundAny = true
+                                    invokeFavOnCallback(item, newIsFav)
+                                }
+                            } finally {
+                                value.finishBroadcast()
+                            }
+                        }
+                    }
+                    (islandIface != null && islandIface.isInstance(value)) ||
+                    (keyguardIface != null && keyguardIface.isInstance(value)) -> {
+                        foundAny = true
+                        invokeFavOnCallback(value, newIsFav)
+                    }
+                    value is Collection<*> -> {
+                        for (item in value) {
+                            if (item != null && ((islandIface != null && islandIface.isInstance(item)) ||
+                                (keyguardIface != null && keyguardIface.isInstance(item)))) {
+                                foundAny = true
+                                invokeFavOnCallback(item, newIsFav)
+                            }
+                        }
+                    }
+                    value is Map<*, *> -> {
+                        for (item in value.values) {
+                            if (item != null && ((islandIface != null && islandIface.isInstance(item)) ||
+                                (keyguardIface != null && keyguardIface.isInstance(item)))) {
+                                foundAny = true
+                                invokeFavOnCallback(item, newIsFav)
+                            }
+                        }
+                    }
+                }
+            }
+            if (!foundAny) {
+                val fieldList = service.javaClass.declaredFields.joinToString { "${it.name}:${it.type.simpleName}" }
+                Log.i("YandexIslandLike", "No callbacks found in service. Fields: $fieldList")
+            }
+        } catch (e: Throwable) {
+            Log.i("YandexIslandLike", "notifyRemoteCallbacks err: $e")
         }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
         Log.i("YandexIslandLike", "module loaded")
-
-        try {
-            val islandClass = XposedHelpers.findClass(
-                "com.vivo.musicwidgetmix.view.steep.island.IslandMusicWidget",
-                lpparam.classLoader
-            )
-            XposedBridge.hookAllConstructors(islandClass, object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    islandWidgetRef = WeakReference(param.thisObject)
-                    Log.i("YandexIslandLike", "Captured IslandMusicWidget instance")
-                }
-            })
-        } catch (e: Throwable) {
-            Log.i("YandexIslandLike", "IslandMusicWidget hook err: $e")
-        }
 
         try {
             XposedHelpers.findAndHookMethod(
@@ -114,7 +152,7 @@ class MainHook : IXposedHookLoadPackage {
 
                                 controller.transportControls.sendCustomAction(likeAction, null)
                                 Log.i("YandexIslandLike", "sent -> ${likeAction.action}")
-                                notifyIslandWidget(lpparam.classLoader, newIsFav)
+                                notifyRemoteCallbacks(service, lpparam.classLoader, newIsFav)
                                 param.result = Bundle().apply {
                                     putInt("returnCode", 0)
                                 }
