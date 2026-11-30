@@ -12,26 +12,60 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 
 class MainHook : IXposedHookLoadPackage {
 
-    private val ignoredActions = setOf(
-        "get_position",
-        "get_duration",
-        "get_support_event",
-        "get_is_favorite",
-        "get_media_button_data",
-        "get_audio_level",
-        "get_is_tencent_auth",
-        "get_track_name",
-        "get_artist_name",
-        "get_loop_mode",
-        "get_pkg_play_state",
-        "action_data_collect",
-        "action_request_whole_lrc"
-    )
-
     private fun getYandexController(service: Any): MediaController? {
         val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
         val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         return msm.getActiveSessions(null).firstOrNull { it.packageName == "ru.yandex.music" }
+    }
+
+    private fun postFavoriteEvent(cl: ClassLoader, newIsFav: Boolean) {
+        try {
+            val eventClass = XposedHelpers.findClass("com.vivo.musicwidgetmix.event.FavoriteStateChangeEvent", cl)
+            val ctors = eventClass.declaredConstructors.joinToString { c ->
+                c.parameterTypes.joinToString(",", "(", ")") { it.simpleName }
+            }
+            Log.i("YandexIslandLike", "FavoriteStateChangeEvent ctors: $ctors")
+
+            val event = eventClass.declaredConstructors.firstNotNullOfOrNull { ctor ->
+                ctor.isAccessible = true
+                val p = ctor.parameterTypes
+                when {
+                    p.size == 1 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) ->
+                        ctor.newInstance(newIsFav)
+                    p.size == 2 && (p[0] == Boolean::class.javaPrimitiveType || p[0] == Boolean::class.javaObjectType) && p[1] == String::class.java ->
+                        ctor.newInstance(newIsFav, "ru.yandex.music")
+                    p.size == 2 && p[0] == String::class.java && (p[1] == Boolean::class.javaPrimitiveType || p[1] == Boolean::class.javaObjectType) ->
+                        ctor.newInstance("ru.yandex.music", newIsFav)
+                    else -> null
+                }
+            }
+
+            if (event == null) {
+                Log.i("YandexIslandLike", "Could not instantiate FavoriteStateChangeEvent")
+                return
+            }
+
+            val busClass = XposedHelpers.findClassIfExists("org.greenrobot.eventbus.EventBus", cl)
+                ?: XposedHelpers.findClassIfExists("org.greenrobot.eventbus.c", cl)
+            if (busClass != null) {
+                val getDefault = busClass.declaredMethods.firstOrNull {
+                    it.parameterTypes.isEmpty() && it.returnType == busClass
+                }
+                val bus = getDefault?.invoke(null)
+                val postMethod = busClass.declaredMethods.firstOrNull {
+                    it.parameterTypes.size == 1 && it.parameterTypes[0] == Any::class.java && it.returnType == Void.TYPE
+                }
+                if (bus != null && postMethod != null) {
+                    postMethod.isAccessible = true
+                    postMethod.invoke(bus, event)
+                    Log.i("YandexIslandLike", "Posted FavoriteStateChangeEvent($newIsFav) via ${busClass.name}")
+                }
+            } else {
+                Log.i("YandexIslandLike", "EventBus class not found")
+            }
+        } catch (e: Throwable) {
+            Log.i("YandexIslandLike", "postFavoriteEvent err: $e")
+        }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -49,16 +83,11 @@ class MainHook : IXposedHookLoadPackage {
 
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val action = param.args[0] as? String ?: return
+                        if (action != "action_favorite") return
+
                         val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
                         val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
-
-                        if (action !in ignoredActions) {
-                            Log.i("YandexIslandLike", "CLICK/CMD -> action=$action, pkg=$currentPkg")
-                        }
-
                         if (currentPkg != "ru.yandex.music") return
-                        if (action.startsWith("get_")) return
-                        if (!action.contains("fav", ignoreCase = true) && !action.contains("like", ignoreCase = true)) return
 
                         try {
                             val controller = getYandexController(service)
@@ -67,8 +96,10 @@ class MainHook : IXposedHookLoadPackage {
                             }
 
                             if (likeAction != null) {
+                                val newIsFav = (likeAction.action == "actionLike")
                                 controller.transportControls.sendCustomAction(likeAction, null)
                                 Log.i("YandexIslandLike", "sent -> ${likeAction.action}")
+                                postFavoriteEvent(lpparam.classLoader, newIsFav)
                                 param.result = Bundle().apply {
                                     putInt("returnCode", 0)
                                 }
