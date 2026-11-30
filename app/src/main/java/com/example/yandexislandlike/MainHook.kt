@@ -28,7 +28,7 @@ class MainHook : IXposedHookLoadPackage {
 
         try {
             XposedHelpers.findAndHookMethod(
-                "com.vivo.musicwidgetmix.service.MusicWidgetMixService\$g",
+                "com.vivo.musicwidgetmix.service.MusicWidgetMixService" + "$" + "g",
                 lpparam.classLoader,
                 "execute",
                 String::class.java,
@@ -79,7 +79,7 @@ class MainHook : IXposedHookLoadPackage {
 
                         val inBundle = bundleToStr(param.args[1] as? Bundle)
                         val outBundle = bundleToStr(param.result as? Bundle)
-                        XposedBridge.log("YandexIslandLike: $action | in=$inBundle \vert{} out=$outBundle")
+                        XposedBridge.log("YandexIslandLike: $action | in=$inBundle | out=$outBundle")
                     }
                 }
             )
