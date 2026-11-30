@@ -4,14 +4,19 @@ import android.content.Context
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.RemoteCallbackList
 import android.util.Log
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.lang.ref.WeakReference
 
 class MainHook : IXposedHookLoadPackage {
 
+    @Volatile private var lastServiceRef: WeakReference<Any>? = null
     @Volatile private var optimisticFav: Boolean? = null
     @Volatile private var optimisticUntil: Long = 0L
 
@@ -19,6 +24,43 @@ class MainHook : IXposedHookLoadPackage {
         val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
         val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         return msm.getActiveSessions(null).firstOrNull { it.packageName == "ru.yandex.music" }
+    }
+
+    private fun getCurrentYandexFav(service: Any): Boolean? {
+        val opt = optimisticFav
+        if (opt != null && System.currentTimeMillis() < optimisticUntil) {
+            return opt
+        }
+        val controller = getYandexController(service) ?: return null
+        val likeAction = controller.playbackState?.customActions?.firstOrNull {
+            it.action == "actionLike" || it.action == "actionUndoLike"
+        } ?: return null
+        return likeAction.action == "actionUndoLike"
+    }
+
+    private fun broadcastFavoriteState(service: Any, newIsFav: Boolean) {
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val cbList = XposedHelpers.getObjectField(service, "x") as? RemoteCallbackList<*> ?: return@post
+                synchronized(cbList) {
+                    val count = cbList.beginBroadcast()
+                    try {
+                        for (i in 0 until count) {
+                            val cb = cbList.getBroadcastItem(i) ?: continue
+                            val bundle = Bundle().apply {
+                                putBoolean("isFavorite", newIsFav)
+                            }
+                            XposedHelpers.callMethod(cb, "e", "EVENT_FAVORITE_STATE_CHANGED", bundle)
+                        }
+                        Log.i("YandexIslandLike", "Broadcasted EVENT_FAVORITE_STATE_CHANGED(isFavorite=$newIsFav) to $count")
+                    } finally {
+                        cbList.finishBroadcast()
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.i("YandexIslandLike", "broadcastFavoriteState err: $e")
+            }
+        }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -34,16 +76,20 @@ class MainHook : IXposedHookLoadPackage {
                 Bundle::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val ev = param.args[0] as? String
-                        val b = param.args[1] as? Bundle
-                        val keys = b?.keySet()?.joinToString { k -> "$k=${b.get(k)}" } ?: "null"
-                        Log.i("YandexIslandLike", "CB.e -> event=$ev, bundle={$keys}")
+                        val ev = param.args[0] as? String ?: return
+                        val b = param.args[1] as? Bundle ?: return
+                        if (ev == "EVENT_MUSIC_INFO_INIT" && b.getString("packageName") == "ru.yandex.music") {
+                            val service = lastServiceRef?.get() ?: return
+                            val fav = getCurrentYandexFav(service)
+                            if (fav != null) {
+                                b.putBoolean("isFavorite", fav)
+                            }
+                        }
                     }
                 }
             )
-            Log.i("YandexIslandLike", "CB.e hook installed OK")
         } catch (e: Throwable) {
-            Log.i("YandexIslandLike", "CB.e hook FAILED -> $e")
+            Log.i("YandexIslandLike", "CB.e hook err: $e")
         }
 
         XposedHelpers.findAndHookMethod(
@@ -56,9 +102,11 @@ class MainHook : IXposedHookLoadPackage {
 
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val action = param.args[0] as? String ?: return
+                    val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
+                    lastServiceRef = WeakReference(service)
+
                     if (action != "action_favorite") return
 
-                    val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
                     val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
                     if (currentPkg != "ru.yandex.music") return
 
@@ -75,6 +123,7 @@ class MainHook : IXposedHookLoadPackage {
 
                             controller.transportControls.sendCustomAction(likeAction, null)
                             Log.i("YandexIslandLike", "sent -> ${likeAction.action}")
+                            broadcastFavoriteState(service, newIsFav)
                             param.result = Bundle().apply {
                                 putInt("returnCode", 0)
                             }
@@ -87,6 +136,8 @@ class MainHook : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val action = param.args[0] as? String ?: return
                     val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
+                    lastServiceRef = WeakReference(service)
+
                     val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
                     if (currentPkg != "ru.yandex.music") return
 
@@ -96,18 +147,10 @@ class MainHook : IXposedHookLoadPackage {
                         val mask = out.getInt("returnData", 0)
                         out.putInt("returnData", mask or 0x3FF)
                     } else if (action == "get_is_favorite") {
-                        val opt = optimisticFav
-                        if (opt != null && System.currentTimeMillis() < optimisticUntil) {
-                            out.putBoolean("returnData", opt)
-                            return
-                        }
                         try {
-                            val controller = getYandexController(service)
-                            val likeAction = controller?.playbackState?.customActions?.firstOrNull {
-                                it.action == "actionLike" || it.action == "actionUndoLike"
-                            }
-                            if (likeAction != null) {
-                                out.putBoolean("returnData", likeAction.action == "actionUndoLike")
+                            val fav = getCurrentYandexFav(service)
+                            if (fav != null) {
+                                out.putBoolean("returnData", fav)
                             }
                         } catch (e: Throwable) {
                             Log.i("YandexIslandLike", "get_is_favorite err: $e")
