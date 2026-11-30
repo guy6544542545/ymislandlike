@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.os.Bundle
+import android.util.Log
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -28,7 +29,7 @@ class MainHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
-        XposedBridge.log("YandexIslandLike: module loaded")
+        Log.i("YandexIslandLike", "YandexIslandLike: module loaded")
 
         try {
             XposedHelpers.findAndHookMethod(
@@ -45,7 +46,7 @@ class MainHook : IXposedHookLoadPackage {
                         val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
 
                         if (action !in ignoredActions) {
-                            XposedBridge.log("YandexIslandLike: CLICK/CMD -> action=$action, pkg=$currentPkg")
+                            Log.i("YandexIslandLike", "YandexIslandLike: CLICK/CMD -> action=$action, pkg=$currentPkg")
                         }
 
                         if (currentPkg != "ru.yandex.music") return
@@ -55,7 +56,7 @@ class MainHook : IXposedHookLoadPackage {
                             val controller = getYandexController(service)
                             val customActions = controller?.playbackState?.customActions
                             val names = customActions?.joinToString { "${it.action}:${it.name}" }
-                            XposedBridge.log("YandexIslandLike: actions=[$names]")
+                            Log.i("YandexIslandLike", "YandexIslandLike: actions=[$names]")
 
                             val likeAction = customActions?.firstOrNull {
                                 val name = it.name.toString()
@@ -67,13 +68,13 @@ class MainHook : IXposedHookLoadPackage {
 
                             if (likeAction != null) {
                                 controller.transportControls.sendCustomAction(likeAction, null)
-                                XposedBridge.log("YandexIslandLike: sent -> ${likeAction.name}")
+                                Log.i("YandexIslandLike", "YandexIslandLike: sent -> ${likeAction.name}")
                                 param.result = Bundle().apply {
                                     putInt("returnCode", 0)
                                 }
                             }
                         } catch (e: Throwable) {
-                            XposedBridge.log("YandexIslandLike error: $e")
+                            Log.i("YandexIslandLike", "YandexIslandLike error: $e")
                         }
                     }
 
@@ -104,15 +105,15 @@ class MainHook : IXposedHookLoadPackage {
                                     out.putBoolean("returnData", isFav)
                                 }
                             } catch (e: Throwable) {
-                                XposedBridge.log("YandexIslandLike get_is_favorite err: $e")
+                                Log.i("YandexIslandLike", "YandexIslandLike get_is_favorite err: $e")
                             }
                         }
                     }
                 }
             )
-            XposedBridge.log("YandexIslandLike: hook installed OK")
+            Log.i("YandexIslandLike", "YandexIslandLike: hook installed OK")
         } catch (e: Throwable) {
-            XposedBridge.log("YandexIslandLike: hook FAILED -> $e")
+            Log.i("YandexIslandLike", "YandexIslandLike: hook FAILED -> $e")
         }
     }
 }
