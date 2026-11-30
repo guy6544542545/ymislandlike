@@ -1,6 +1,7 @@
 package com.example.yandexislandlike
 
 import android.content.Context
+import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.os.Bundle
 import de.robv.android.xposed.IXposedHookLoadPackage
@@ -11,20 +12,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 
 class MainHook : IXposedHookLoadPackage {
 
-    private fun bundleToStr(b: Bundle?): String {
-        if (b == null) return "null"
-        return try {
-            b.keySet().joinToString(", ", "{", "}") { key ->
-                "$key=${b.get(key)}"
-            }
-        } catch (e: Throwable) {
-            "err:$e"
-        }
+    private fun getYandexController(service: Any): MediaController? {
+        val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return null
+        val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        return msm.getActiveSessions(null).firstOrNull { it.packageName == "ru.yandex.music" }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
-        XposedBridge.log("YandexIslandLike: module loaded in ${lpparam.packageName}")
+        XposedBridge.log("YandexIslandLike: module loaded")
 
         try {
             XposedHelpers.findAndHookMethod(
@@ -43,23 +39,27 @@ class MainHook : IXposedHookLoadPackage {
                         val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
                         if (currentPkg != "ru.yandex.music") return
 
+                        XposedBridge.log("YandexIslandLike: action_favorite caught!")
                         try {
-                            val context = XposedHelpers.getObjectField(service, "a") as? Context ?: return
-                            val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
-                            val controllers = msm.getActiveSessions(null)
-                            val yandexController = controllers.firstOrNull { it.packageName == "ru.yandex.music" }
-                            val customActions = yandexController?.playbackState?.customActions
+                            val controller = getYandexController(service)
+                            val customActions = controller?.playbackState?.customActions
+                            val names = customActions?.joinToString { "${it.action}:${it.name}" }
+                            XposedBridge.log("YandexIslandLike: actions=[$names]")
 
                             val likeAction = customActions?.firstOrNull {
                                 val name = it.name.toString()
+                                val act = it.action.toString()
                                 name.startsWith("Нравится", ignoreCase = true) ||
-                                    name.startsWith("Like", ignoreCase = true)
+                                    name.startsWith("Like", ignoreCase = true) ||
+                                    act.contains("like", ignoreCase = true)
                             }
 
                             if (likeAction != null) {
-                                yandexController.transportControls.sendCustomAction(likeAction, null)
-                                XposedBridge.log("YandexIslandLike: sent like action -> ${likeAction.name}")
-                                param.result = Bundle()
+                                controller.transportControls.sendCustomAction(likeAction, null)
+                                XposedBridge.log("YandexIslandLike: sent -> ${likeAction.name}")
+                                param.result = Bundle().apply {
+                                    putInt("returnCode", 0)
+                                }
                             }
                         } catch (e: Throwable) {
                             XposedBridge.log("YandexIslandLike error: $e")
@@ -68,18 +68,34 @@ class MainHook : IXposedHookLoadPackage {
 
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val action = param.args[0] as? String ?: return
-                        if (action != "get_support_event" &&
-                            action != "get_is_favorite" &&
-                            action != "get_media_button_data"
-                        ) return
-
                         val service = XposedHelpers.getObjectField(param.thisObject, "a") ?: return
                         val currentPkg = XposedHelpers.getObjectField(service, "g") as? String
                         if (currentPkg != "ru.yandex.music") return
 
-                        val inBundle = bundleToStr(param.args[1] as? Bundle)
-                        val outBundle = bundleToStr(param.result as? Bundle)
-                        XposedBridge.log("YandexIslandLike: $action | in=$inBundle | out=$outBundle")
+                        val out = param.result as? Bundle ?: return
+
+                        if (action == "get_support_event") {
+                            val mask = out.getInt("returnData", 0)
+                            out.putInt("returnData", mask or 8)
+                        } else if (action == "get_is_favorite") {
+                            try {
+                                val controller = getYandexController(service)
+                                val likeAction = controller?.playbackState?.customActions?.firstOrNull {
+                                    val name = it.name.toString()
+                                    name.startsWith("Нравится", ignoreCase = true) ||
+                                        name.startsWith("Like", ignoreCase = true)
+                                }
+                                if (likeAction != null) {
+                                    val name = likeAction.name.toString()
+                                    val isFav = name.contains("Выбрано", ignoreCase = true) ||
+                                        name.contains("Убрать", ignoreCase = true) ||
+                                        name.contains("Unlike", ignoreCase = true)
+                                    out.putBoolean("returnData", isFav)
+                                }
+                            } catch (e: Throwable) {
+                                XposedBridge.log("YandexIslandLike get_is_favorite err: $e")
+                            }
+                        }
                     }
                 }
             )
