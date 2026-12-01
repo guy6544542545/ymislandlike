@@ -17,7 +17,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -28,8 +28,8 @@ class MainHook : IXposedHookLoadPackage {
 
     @Volatile private var outerServiceField: Field? = null
     @Volatile private var cbListField: Field? = null
-    @Volatile private var dispatchMethod: Method? = null
-    private val cbHookInstalled = AtomicBoolean(false)
+    private val dispatchMethods = ConcurrentHashMap<Class<*>, Method>()
+    private val hookedCbClasses = ConcurrentHashMap.newKeySet<Class<*>>()
 
     private fun getOuterService(innerObj: Any, serviceClass: Class<*>): Any? {
         var f = outerServiceField
@@ -114,15 +114,18 @@ class MainHook : IXposedHookLoadPackage {
         return f?.get(service) as? RemoteCallbackList<*>
     }
 
-    private fun findDispatchMethod(cbClass: Class<*>): Method? {
-        return cbClass.declaredMethods.firstOrNull { m ->
-            m.parameterTypes.size == 2 &&
-                m.parameterTypes[0] == String::class.java &&
-                m.parameterTypes[1] == Bundle::class.java
-        } ?: cbClass.methods.firstOrNull { m ->
-            m.parameterTypes.size == 2 &&
-                m.parameterTypes[0] == String::class.java &&
-                m.parameterTypes[1] == Bundle::class.java
+    private fun getDispatchMethod(cbClass: Class<*>): Method? {
+        return dispatchMethods.computeIfAbsent(cbClass) { cls ->
+            val m = cls.declaredMethods.firstOrNull {
+                it.parameterTypes.size == 2 &&
+                    it.parameterTypes[0] == String::class.java &&
+                    it.parameterTypes[1] == Bundle::class.java
+            } ?: cls.methods.firstOrNull {
+                it.parameterTypes.size == 2 &&
+                    it.parameterTypes[0] == String::class.java &&
+                    it.parameterTypes[1] == Bundle::class.java
+            }
+            m?.apply { isAccessible = true }
         }
     }
 
@@ -143,38 +146,36 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun ensureCallbackHooked(service: Any) {
-        if (cbHookInstalled.get()) return
+    private fun ensureCallbacksHooked(service: Any) {
         val cbList = getCallbackList(service) ?: return
         synchronized(cbList) {
             val count = cbList.beginBroadcast()
             try {
-                if (count > 0) {
-                    val sample = cbList.getBroadcastItem(0) ?: return
-                    val method = findDispatchMethod(sample.javaClass)?.apply { isAccessible = true } ?: return
-                    dispatchMethod = method
-                    if (cbHookInstalled.compareAndSet(false, true)) {
-                        XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                            override fun beforeHookedMethod(param: MethodHookParam) {
-                                val ev = param.args[0] as? String ?: return
-                                if (ev == "EVENT_FAVORITE_STATE_CHANGED") return
+                for (i in 0 until count) {
+                    val cb = cbList.getBroadcastItem(i) ?: continue
+                    val cls = cb.javaClass
+                    if (!hookedCbClasses.add(cls)) continue
+                    val method = getDispatchMethod(cls) ?: continue
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val ev = param.args[0] as? String ?: return
+                            if (ev == "EVENT_FAVORITE_STATE_CHANGED") return
 
-                                val b = param.args[1] as? Bundle ?: return
-                                val svc = lastServiceRef?.get() ?: return
-                                if (!isYandexActive(svc)) return
+                            val b = param.args[1] as? Bundle ?: return
+                            val svc = lastServiceRef?.get() ?: return
+                            if (!isYandexActive(svc)) return
 
-                                val fav = getCurrentYandexFav(svc) ?: return
-                                if (b.containsKey("isFavorite")) {
-                                    b.putBoolean("isFavorite", fav)
-                                }
-                                if (lastSyncedFav != fav) {
-                                    lastSyncedFav = fav
-                                    broadcastFavoriteState(svc, fav)
-                                }
+                            val fav = getCurrentYandexFav(svc) ?: return
+                            if (b.containsKey("isFavorite")) {
+                                b.putBoolean("isFavorite", fav)
                             }
-                        })
-                        Log.i("YandexIslandLike", "Dynamic CB hook installed on ${sample.javaClass.name}.${method.name}")
-                    }
+                            if (lastSyncedFav != fav) {
+                                lastSyncedFav = fav
+                                broadcastFavoriteState(svc, fav)
+                            }
+                        }
+                    })
+                    Log.i("YandexIslandLike", "Dynamic CB hook installed on ${cls.name}.${method.name}")
                 }
             } finally {
                 cbList.finishBroadcast()
@@ -191,14 +192,15 @@ class MainHook : IXposedHookLoadPackage {
                     try {
                         for (i in 0 until count) {
                             val cb = cbList.getBroadcastItem(i) ?: continue
-                            val method = dispatchMethod ?: findDispatchMethod(cb.javaClass)?.apply {
-                                isAccessible = true
-                                dispatchMethod = this
-                            } ?: continue
-                            val bundle = Bundle().apply {
-                                putBoolean("isFavorite", newIsFav)
+                            try {
+                                val method = getDispatchMethod(cb.javaClass) ?: continue
+                                val bundle = Bundle().apply {
+                                    putBoolean("isFavorite", newIsFav)
+                                }
+                                method.invoke(cb, "EVENT_FAVORITE_STATE_CHANGED", bundle)
+                            } catch (e: Throwable) {
+                                Log.i("YandexIslandLike", "broadcast item err (${cb.javaClass.name}): $e")
                             }
-                            method.invoke(cb, "EVENT_FAVORITE_STATE_CHANGED", bundle)
                         }
                     } finally {
                         cbList.finishBroadcast()
@@ -231,7 +233,7 @@ class MainHook : IXposedHookLoadPackage {
                     val action = param.args[0] as? String ?: return
                     val service = getOuterService(param.thisObject, serviceClass) ?: return
                     lastServiceRef = WeakReference(service)
-                    ensureCallbackHooked(service)
+                    ensureCallbacksHooked(service)
 
                     if (action == "action_play_next" || action == "action_play_prev") {
                         optimisticFav = null
