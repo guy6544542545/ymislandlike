@@ -1,13 +1,20 @@
 package com.example.yandexislandlike
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.RemoteCallbackList
+import android.os.SystemClock
 import android.util.Log
+import android.view.View
+import android.widget.ProgressBar
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -19,6 +26,9 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.sin
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -26,11 +36,29 @@ class MainHook : IXposedHookLoadPackage {
     @Volatile private var optimisticFav: Boolean? = null
     @Volatile private var optimisticUntil: Long = 0L
     @Volatile private var lastSyncedFav: Boolean? = null
+    @Volatile private var isPlaying: Boolean = true
 
     @Volatile private var outerServiceField: Field? = null
     @Volatile private var cbListField: Field? = null
     private val dispatchMethods = ConcurrentHashMap<Class<*>, Method>()
     private val hookedCbClasses = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+    private val seekBarLogged = AtomicBoolean(false)
+
+    private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.WHITE
+    }
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(90, 255, 255, 255)
+    }
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val wavePath = Path()
 
     private fun getOuterService(innerObj: Any, serviceClass: Class<*>): Any? {
         var f = outerServiceField
@@ -163,9 +191,12 @@ class MainHook : IXposedHookLoadPackage {
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val ev = param.args[0] as? String ?: return
+                            val b = param.args[1] as? Bundle ?: return
+                            if (b.containsKey("playState")) {
+                                isPlaying = (b.getInt("playState", 0) == 3)
+                            }
                             if (ev == "EVENT_FAVORITE_STATE_CHANGED") return
 
-                            val b = param.args[1] as? Bundle ?: return
                             val svc = lastServiceRef?.get() ?: return
                             if (!isYandexActive(svc)) return
 
@@ -216,9 +247,127 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun hookWavySeekBar(cl: ClassLoader) {
+        try {
+            val seekBarClass = XposedHelpers.findClassIfExists(
+                "com.vivo.musicwidgetmix.view.MusicSeekBar",
+                cl
+            ) ?: return
+
+            XposedHelpers.findAndHookMethod(
+                seekBarClass,
+                "onDraw",
+                Canvas::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val view = param.thisObject as? View ?: return
+                        val canvas = param.args[0] as? Canvas ?: return
+                        if (view.width <= 0 || view.height <= 0) return
+
+                        val progress: Float
+                        val max: Float
+                        if (view is ProgressBar) {
+                            progress = view.progress.toFloat()
+                            max = view.max.toFloat()
+                        } else {
+                            progress = try {
+                                (XposedHelpers.callMethod(view, "getProgress") as? Number)?.toFloat() ?: 0f
+                            } catch (_: Throwable) {
+                                return
+                            }
+                            max = try {
+                                (XposedHelpers.callMethod(view, "getMax") as? Number)?.toFloat() ?: 100f
+                            } catch (_: Throwable) {
+                                return
+                            }
+                        }
+                        if (max <= 0f) return
+
+                        if (seekBarLogged.compareAndSet(false, true)) {
+                            Log.i("YandexIslandLike", "MusicSeekBar wavy onDraw active (${view.width}x${view.height})")
+                        }
+
+                        val density = view.resources.displayMetrics.density
+                        val strokeWidth = 2.6f * density
+                        wavePaint.strokeWidth = strokeWidth
+                        trackPaint.strokeWidth = strokeWidth
+
+                        val startX = view.paddingLeft.toFloat() + 6f * density
+                        val endX = view.width - view.paddingRight.toFloat() - 6f * density
+                        if (endX <= startX) return
+
+                        val centerY = view.height / 2f
+                        val fraction = (progress / max).coerceIn(0f, 1f)
+                        val progressX = startX + (endX - startX) * fraction
+
+                        // Неактивная часть дорожки
+                        if (progressX < endX) {
+                            canvas.drawLine(progressX, centerY, endX, centerY, trackPaint)
+                        }
+
+                        // Волнистая активная часть (Material 3)
+                        if (progressX > startX) {
+                            val waveLength = 22f * density
+                            val baseAmp = if (isPlaying) 2.5f * density else 0f
+                            val phase = if (isPlaying) {
+                                (SystemClock.uptimeMillis() % 1100L) / 1100f * (2f * PI.toFloat())
+                            } else {
+                                0f
+                            }
+                            val step = 2f * density
+                            val taperDist = 8f * density
+
+                            wavePath.reset()
+                            var x = startX
+                            var first = true
+                            while (x <= progressX) {
+                                val distToEnd = progressX - x
+                                val taper = if (distToEnd < taperDist) (distToEnd / taperDist) else 1f
+                                val y = centerY + sin(((x - startX) / waveLength) * 2f * PI.toFloat() - phase) * baseAmp * taper
+                                if (first) {
+                                    wavePath.moveTo(x, y)
+                                    first = false
+                                } else {
+                                    wavePath.lineTo(x, y)
+                                }
+                                x += step
+                            }
+                            wavePath.lineTo(progressX, centerY)
+                            canvas.drawPath(wavePath, wavePaint)
+                        }
+
+                        // Вертикальный бегунок-капсула
+                        val thumbW = 3.2f * density
+                        val thumbH = 12f * density
+                        canvas.drawRoundRect(
+                            progressX - thumbW / 2f,
+                            centerY - thumbH / 2f,
+                            progressX + thumbW / 2f,
+                            centerY + thumbH / 2f,
+                            thumbW / 2f,
+                            thumbW / 2f,
+                            thumbPaint
+                        )
+
+                        if (isPlaying && view.isAttachedToWindow && view.windowVisibility == View.VISIBLE) {
+                            view.postInvalidateOnAnimation()
+                        }
+
+                        param.result = null
+                    }
+                }
+            )
+            Log.i("YandexIslandLike", "Wavy MusicSeekBar hook installed")
+        } catch (e: Throwable) {
+            Log.i("YandexIslandLike", "Wavy SeekBar hook err: $e")
+        }
+    }
+
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
         Log.i("YandexIslandLike", "module loaded")
+
+        hookWavySeekBar(lpparam.classLoader)
 
         try {
             val serviceClass = XposedHelpers.findClass(
