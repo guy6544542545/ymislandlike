@@ -17,6 +17,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 class MainHook : IXposedHookLoadPackage {
@@ -29,7 +30,7 @@ class MainHook : IXposedHookLoadPackage {
     @Volatile private var outerServiceField: Field? = null
     @Volatile private var cbListField: Field? = null
     private val dispatchMethods = ConcurrentHashMap<Class<*>, Method>()
-    private val hookedCbClasses = ConcurrentHashMap.newKeySet<Class<*>>()
+    private val hookedCbClasses = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
 
     private fun getOuterService(innerObj: Any, serviceClass: Class<*>): Any? {
         var f = outerServiceField
@@ -115,18 +116,21 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     private fun getDispatchMethod(cbClass: Class<*>): Method? {
-        return dispatchMethods.computeIfAbsent(cbClass) { cls ->
-            val m = cls.declaredMethods.firstOrNull {
-                it.parameterTypes.size == 2 &&
-                    it.parameterTypes[0] == String::class.java &&
-                    it.parameterTypes[1] == Bundle::class.java
-            } ?: cls.methods.firstOrNull {
-                it.parameterTypes.size == 2 &&
-                    it.parameterTypes[0] == String::class.java &&
-                    it.parameterTypes[1] == Bundle::class.java
-            }
-            m?.apply { isAccessible = true }
+        dispatchMethods[cbClass]?.let { return it }
+        val m = cbClass.declaredMethods.firstOrNull {
+            it.parameterTypes.size == 2 &&
+                it.parameterTypes[0] == String::class.java &&
+                it.parameterTypes[1] == Bundle::class.java
+        } ?: cbClass.methods.firstOrNull {
+            it.parameterTypes.size == 2 &&
+                it.parameterTypes[0] == String::class.java &&
+                it.parameterTypes[1] == Bundle::class.java
         }
+        if (m != null) {
+            m.isAccessible = true
+            dispatchMethods[cbClass] = m
+        }
+        return m
     }
 
     private fun findExecuteMethod(serviceClass: Class<*>, cl: ClassLoader): Method? {
