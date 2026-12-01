@@ -25,23 +25,6 @@ jobs:
       - name: Build Debug APK
         run: gradle :app:assembleDebug
 
-      - name: Decode Keystore
-        run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.p12"
-
-      - name: Sign APK
-        run: |
-          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks "$RUNNER_TEMP/release.p12" \
-            --ks-type PKCS12 \
-            --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
-            --key-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
-            --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
-            "$APK_PATH"
-          "$BUILD_TOOLS/apksigner" verify "$APK_PATH"
-
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
