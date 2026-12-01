@@ -35,7 +35,9 @@ class MainHook : IXposedHookLoadPackage {
         var f = outerServiceField
         if (f == null) {
             f = innerObj.javaClass.declaredFields.firstOrNull {
-                !Modifier.isStatic(it.modifiers) && serviceClass.isAssignableFrom(it.type)
+                !Modifier.isStatic(it.modifiers) &&
+                    it.type != Any::class.java &&
+                    it.type.isAssignableFrom(serviceClass)
             }?.apply { isAccessible = true }
             outerServiceField = f
         }
@@ -124,6 +126,23 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun findExecuteMethod(serviceClass: Class<*>, cl: ClassLoader): Method? {
+        val candidates = mutableListOf<Class<*>>()
+        candidates.addAll(serviceClass.declaredClasses)
+        for (c in 'a'..'z') {
+            val cls = XposedHelpers.findClassIfExists("${serviceClass.name}\$$c", cl)
+            if (cls != null && cls !in candidates) candidates.add(cls)
+        }
+        return candidates.firstNotNullOfOrNull { inner ->
+            inner.declaredMethods.firstOrNull { m ->
+                m.name == "execute" &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == String::class.java &&
+                    m.parameterTypes[1] == Bundle::class.java
+            }
+        }
+    }
+
     private fun ensureCallbackHooked(service: Any) {
         if (cbHookInstalled.get()) return
         val cbList = getCallbackList(service) ?: return
@@ -193,6 +212,7 @@ class MainHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "com.vivo.musicwidgetmix") return
+        Log.i("YandexIslandLike", "module loaded")
 
         try {
             val serviceClass = XposedHelpers.findClass(
@@ -200,15 +220,7 @@ class MainHook : IXposedHookLoadPackage {
                 lpparam.classLoader
             )
 
-            val executeMethod = serviceClass.declaredClasses.firstNotNullOfOrNull { inner ->
-                inner.declaredMethods.firstOrNull { m ->
-                    m.name == "execute" &&
-                        m.parameterTypes.size == 2 &&
-                        m.parameterTypes[0] == String::class.java &&
-                        m.parameterTypes[1] == Bundle::class.java
-                }
-            }
-
+            val executeMethod = findExecuteMethod(serviceClass, lpparam.classLoader)
             if (executeMethod == null) {
                 Log.i("YandexIslandLike", "execute(String, Bundle) not found")
                 return
