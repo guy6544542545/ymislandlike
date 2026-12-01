@@ -42,6 +42,7 @@ class MainHook : IXposedHookLoadPackage {
     @Volatile private var cbListField: Field? = null
     private val dispatchMethods = ConcurrentHashMap<Class<*>, Method>()
     private val hookedCbClasses = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+    private val isBroadcasting = AtomicBoolean(false)
     private val seekBarLogged = AtomicBoolean(false)
 
     private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -179,47 +180,54 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     private fun ensureCallbacksHooked(service: Any) {
-        val cbList = getCallbackList(service) ?: return
-        synchronized(cbList) {
-            val count = cbList.beginBroadcast()
-            try {
-                for (i in 0 until count) {
-                    val cb = cbList.getBroadcastItem(i) ?: continue
-                    val cls = cb.javaClass
-                    if (!hookedCbClasses.add(cls)) continue
-                    val method = getDispatchMethod(cls) ?: continue
-                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val ev = param.args[0] as? String ?: return
-                            val b = param.args[1] as? Bundle ?: return
-                            if (b.containsKey("playState")) {
-                                isPlaying = (b.getInt("playState", 0) == 3)
-                            }
-                            if (ev == "EVENT_FAVORITE_STATE_CHANGED") return
+        if (!isBroadcasting.compareAndSet(false, true)) return
+        try {
+            val cbList = getCallbackList(service) ?: return
+            synchronized(cbList) {
+                val count = cbList.beginBroadcast()
+                try {
+                    for (i in 0 until count) {
+                        val cb = cbList.getBroadcastItem(i) ?: continue
+                        val cls = cb.javaClass
+                        if (!hookedCbClasses.add(cls)) continue
+                        val method = getDispatchMethod(cls) ?: continue
+                        XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val ev = param.args[0] as? String ?: return
+                                val b = param.args[1] as? Bundle ?: return
+                                if (b.containsKey("playState")) {
+                                    isPlaying = (b.getInt("playState", 0) == 3)
+                                }
+                                if (ev == "EVENT_FAVORITE_STATE_CHANGED") return
 
-                            val svc = lastServiceRef?.get() ?: return
-                            if (!isYandexActive(svc)) return
+                                val svc = lastServiceRef?.get() ?: return
+                                if (!isYandexActive(svc)) return
 
-                            val fav = getCurrentYandexFav(svc) ?: return
-                            if (b.containsKey("isFavorite")) {
-                                b.putBoolean("isFavorite", fav)
+                                val fav = getCurrentYandexFav(svc) ?: return
+                                if (b.containsKey("isFavorite")) {
+                                    b.putBoolean("isFavorite", fav)
+                                }
+                                if (lastSyncedFav != fav) {
+                                    lastSyncedFav = fav
+                                    broadcastFavoriteState(svc, fav)
+                                }
                             }
-                            if (lastSyncedFav != fav) {
-                                lastSyncedFav = fav
-                                broadcastFavoriteState(svc, fav)
-                            }
-                        }
-                    })
-                    Log.i("YandexIslandLike", "Dynamic CB hook installed on ${cls.name}.${method.name}")
+                        })
+                        Log.i("YandexIslandLike", "Dynamic CB hook installed on ${cls.name}.${method.name}")
+                    }
+                } finally {
+                    cbList.finishBroadcast()
                 }
-            } finally {
-                cbList.finishBroadcast()
             }
+        } catch (_: Throwable) {
+        } finally {
+            isBroadcasting.set(false)
         }
     }
 
     private fun broadcastFavoriteState(service: Any, newIsFav: Boolean) {
         Handler(Looper.getMainLooper()).post {
+            if (!isBroadcasting.compareAndSet(false, true)) return@post
             try {
                 val cbList = getCallbackList(service) ?: return@post
                 synchronized(cbList) {
@@ -243,6 +251,8 @@ class MainHook : IXposedHookLoadPackage {
                 }
             } catch (e: Throwable) {
                 Log.i("YandexIslandLike", "broadcastFavoriteState err: $e")
+            } finally {
+                isBroadcasting.set(false)
             }
         }
     }
@@ -300,12 +310,10 @@ class MainHook : IXposedHookLoadPackage {
                         val fraction = (progress / max).coerceIn(0f, 1f)
                         val progressX = startX + (endX - startX) * fraction
 
-                        // Неактивная часть дорожки
                         if (progressX < endX) {
                             canvas.drawLine(progressX, centerY, endX, centerY, trackPaint)
                         }
 
-                        // Волнистая активная часть (Material 3)
                         if (progressX > startX) {
                             val waveLength = 22f * density
                             val baseAmp = if (isPlaying) 2.5f * density else 0f
@@ -336,7 +344,6 @@ class MainHook : IXposedHookLoadPackage {
                             canvas.drawPath(wavePath, wavePaint)
                         }
 
-                        // Вертикальный бегунок-капсула
                         val thumbW = 3.2f * density
                         val thumbH = 12f * density
                         canvas.drawRoundRect(
